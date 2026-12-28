@@ -31,6 +31,8 @@ jobs:
 
       - name: Check code against checkdb
         uses: ./.github/actions/dbgit/
+        env:
+          PUBLISH_TABLE_SNAPSHOTS: "true"
         with:
           deploy_schema: ${{ vars.SCHEMA_OWNER1 }}
           deploy_schema_password: ${{ vars.SCHEMA_OWNER1 }}
