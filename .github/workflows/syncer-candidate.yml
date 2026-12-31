@@ -1,0 +1,99 @@
+name: Deploy syncer candidate
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        required: true
+        type: string
+    secrets:
+      genpass:
+        required: true
+      schema_password:
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  deploy:
+    # Only the configured integration account can submit same-repository test PRs.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.user.login == vars.SYNCER_TEST_ACTOR &&
+      github.event.pull_request.changed_files == 1
+    runs-on: self-hosted
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Restrict deployment to one generated procedure and an exact locally loaded image.
+      - name: Verify candidate and changed path
+        shell: bash
+        env:
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SERVICE: ${{ inputs.service }}
+        run: |
+          set -euo pipefail
+          pattern='^syncer-ci/([a-f0-9]{12})/(create|modify|rollback|cleanup)/(test-[a-f0-9]{40}-[0-9]+-[0-9]+)/([a-f0-9]{64})$'
+          [[ "$BRANCH" =~ $pattern ]] || exit 1
+          nonce="${BASH_REMATCH[1]}"
+          phase="${BASH_REMATCH[2]}"
+          tag="pioro/syncer:${BASH_REMATCH[3]}"
+          image="sha256:${BASH_REMATCH[4]}"
+          name="CI_$(printf '%s' "$nonce" | tr 'a-f' 'A-F')"
+          path="PROCEDURE/$name.SQL"
+          [[ "$SERVICE" == pdb1 || ("$SERVICE" == target && "$phase" != rollback) ]]
+          # The PR merge ref and the final merge must both contain this exact submitted head.
+          [[ "$(git rev-parse HEAD^2)" == "$HEAD_SHA" ]]
+          [[ "$(git diff --name-only HEAD^1 HEAD)" == "$path" ]]
+          case "$phase" in
+            create) body="DBMS_OUTPUT.PUT_LINE('VERSION_ONE');" ;;
+            modify) body="DBMS_OUTPUT.PUT_LINE('VERSION_TWO');" ;;
+            rollback) body="DBMS_OUTPUT.PUT_LINE(UNKNOWN_IDENTIFIER_FOR_CI);" ;;
+            cleanup) [[ ! -e "$path" ]] ;;
+          esac
+          if [[ "$phase" != cleanup ]]; then
+            [[ -f "$path" && ! -L "$path" ]]
+            printf 'CREATE OR REPLACE PROCEDURE %s IS\nBEGIN\n  %s\nEND;\n/\n' "$name" "$body" | cmp - "$path"
+          fi
+          [[ "$(docker image inspect --format '{{.Id}}' "$tag")" == "$image" ]]
+          echo "CANDIDATE_ID=$image" >> "$GITHUB_ENV"
+
+      # Keep config, Liquibase files and reports in an ephemeral container.
+      - name: Deploy candidate
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO_NAME: ${{ github.repository }}
+          DEPLOY_SCHEMA: ${{ vars.SCHEMA_OWNER1 }}
+          DEPLOY_SCHEMA_PASSWORD: ${{ secrets.schema_password }}
+          GENPASS: ${{ secrets.genpass }}
+          SERVICE: ${{ inputs.service }}
+          HOST: ${{ vars.GENODB_HOST || 'host.docker.internal' }}
+          PORT: ${{ vars.GENODB_PORT || '1521' }}
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_SCHEMA:?Missing SCHEMA_OWNER1 variable}"
+          : "${DEPLOY_SCHEMA_PASSWORD:?Missing SCHEMA_OWNER1 secret}"
+          : "${GENPASS:?Missing GENPASS secret}"
+          echo "Syncer candidate $CANDIDATE_ID $SERVICE PR $PR_NUMBER"
+          docker run --rm --pull=never --add-host host.docker.internal:host-gateway \
+            -v "$GITHUB_WORKSPACE:/dbcode:ro" -e REPOPATH=/dbcode \
+            -e WORKSPACE=/tmp -e OUTPUT_DIRECTORY=/tmp -e SYSDBA=true -e USERNAME=sys \
+            -e HOST -e PORT -e SERVICE -e GENPASS -e DEPLOY_SCHEMA -e DEPLOY_SCHEMA_PASSWORD \
+            -e GITHUB_TOKEN -e PR_NUMBER -e REPO_NAME \
+            --entrypoint /bin/bash "$CANDIDATE_ID" -ec '
+              ACTION=config /entrypoint.sh
+              status=0
+              ACTION=generateall /entrypoint.sh || status=$?
+              ACTION=report /entrypoint.sh
+              exit "$status"
+            '

@@ -9,7 +9,7 @@ on:
 
 jobs:
   on-pr-merge:
-    if: github.event.pull_request.merged == true
+    if: github.event.pull_request.merged == true && !startsWith(github.event.pull_request.head.ref, 'syncer-ci/')
     runs-on: self-hosted
     steps:
       - name: Checkout code
@@ -133,3 +133,15 @@ jobs:
 
         if: always()
 
+  # Reserved branches never fall back to the ordinary deployment image.
+  candidate:
+    if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'syncer-ci/')
+    uses: ./.github/workflows/syncer-candidate.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      service: target
+    secrets:
+      genpass: ${{ secrets.GENPASS }}
+      schema_password: ${{ secrets.SCHEMA_OWNER1 }}

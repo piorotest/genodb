@@ -12,7 +12,7 @@ permissions:
 jobs:
   Deploy_check:
     runs-on: self-hosted  # Use the latest Ubuntu environment.
-    if: github.actor != 'github-actions[bot]'
+    if: github.actor != 'github-actions[bot]' && !startsWith(github.event.pull_request.head.ref, 'syncer-ci/')
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -60,3 +60,16 @@ jobs:
           cat $RUNNER_TEMP/_github_workflow/report.md >> $GITHUB_STEP_SUMMARY
 
         if: always()
+
+  # Reserved branches never fall back to the ordinary deployment image.
+  candidate:
+    if: github.event.action == 'opened' && startsWith(github.event.pull_request.head.ref, 'syncer-ci/')
+    uses: ./.github/workflows/syncer-candidate.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      service: pdb1
+    secrets:
+      genpass: ${{ secrets.GENPASS }}
+      schema_password: ${{ secrets.SCHEMA_OWNER1 }}
