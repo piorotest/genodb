@@ -7,5 +7,7 @@ begin
  -- nowy code sssssssss wwwwww ssssssss
  -- nowszy code 3333333
   -- ale commit2ssss
+  -- nowa procedura
+  error;
 end;
 /
