@@ -12,9 +12,7 @@ on:
       schema_password:
         required: true
 
-permissions:
-  contents: read
-  pull-requests: read
+# Inherit the caller's explicit permissions. Only candidate-snapshot grants contents: write.
 
 jobs:
   deploy:
@@ -23,7 +21,8 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.user.login == vars.SYNCER_TEST_ACTOR &&
-      github.event.pull_request.changed_files == 1
+      (github.event.pull_request.changed_files == 1 ||
+       (inputs.service == 'target' && github.event.pull_request.changed_files == 2))
     runs-on: self-hosted
     timeout-minutes: 15
     steps:
@@ -32,7 +31,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Restrict deployment to one generated procedure and an exact locally loaded image.
+      # Restrict deployment to generated fixtures and an exact locally loaded image.
       - name: Verify candidate and changed path
         shell: bash
         env:
@@ -41,30 +40,86 @@ jobs:
           SERVICE: ${{ inputs.service }}
         run: |
           set -euo pipefail
-          pattern='^syncer-ci/([a-f0-9]{12})/(create|modify|rollback|cleanup)/(test-[a-f0-9]{40}-[0-9]+-[0-9]+)/([a-f0-9]{64})$'
+          pattern='^syncer-ci/([a-f0-9]{12})/(create|modify|rollback|cleanup|table-create|table-add|table-widen|table-invalid)/(test-[a-f0-9]{40}-[0-9]+-[0-9]+)/([a-f0-9]{64})$'
           [[ "$BRANCH" =~ $pattern ]] || exit 1
           nonce="${BASH_REMATCH[1]}"
           phase="${BASH_REMATCH[2]}"
           tag="pioro/syncer:${BASH_REMATCH[3]}"
           image="sha256:${BASH_REMATCH[4]}"
-          name="CI_$(printf '%s' "$nonce" | tr 'a-f' 'A-F')"
-          path="PROCEDURE/$name.SQL"
-          [[ "$SERVICE" == pdb1 || ("$SERVICE" == target && "$phase" != rollback) ]]
-          # The PR merge ref and the final merge must both contain this exact submitted head.
+          suffix=$(printf '%s' "$nonce" | tr 'a-f' 'A-F')
+          [[ "$SERVICE" == pdb1 || ("$SERVICE" == target && "$phase" != rollback && "$phase" != table-invalid) ]]
+          # Verify the exact submitted revision and every path in the merge.
           [[ "$(git rev-parse HEAD^2)" == "$HEAD_SHA" ]]
-          [[ "$(git diff --name-only HEAD^1 HEAD)" == "$path" ]]
-          case "$phase" in
-            create) body="DBMS_OUTPUT.PUT_LINE('VERSION_ONE');" ;;
-            modify) body="DBMS_OUTPUT.PUT_LINE('VERSION_TWO');" ;;
-            rollback) body="DBMS_OUTPUT.PUT_LINE(UNKNOWN_IDENTIFIER_FOR_CI);" ;;
-            cleanup) [[ ! -e "$path" ]] ;;
-          esac
-          if [[ "$phase" != cleanup ]]; then
+          files=$(git diff --name-only HEAD^1 HEAD)
+          publish=false
+          if [[ "$phase" == table-* ]]; then
+            name="CI_T_$suffix"
+            full="TABLE/$name.sql"
+            path="TABLE/DELTA_$name.sql"
+            case "$phase" in
+              table-create) path="$full"; sql="CREATE TABLE $name (ID NUMBER, LABEL VARCHAR2(20 BYTE));" ;;
+              table-add) sql="ALTER TABLE $name ADD FLAG NUMBER;" ;;
+              table-widen) sql="ALTER TABLE $name MODIFY LABEL VARCHAR2(60 BYTE);" ;;
+              table-invalid) sql="ALTER TABLE $name ADD ID NUMBER;" ;;
+            esac
             [[ -f "$path" && ! -L "$path" ]]
-            printf 'CREATE OR REPLACE PROCEDURE %s IS\nBEGIN\n  %s\nEND;\n/\n' "$name" "$body" | cmp - "$path"
+            printf '%s\n' "$sql" | cmp - "$path"
+            if [[ "$phase" == table-add || "$phase" == table-widen ]]; then
+              if [[ "$SERVICE" == pdb1 ]]; then
+                [[ "$files" == "$path" ]]
+                publish=true
+              else
+                # The snapshot is reference DDL only. The generator selects the DELTA.
+                [[ "$files" == "$(printf '%s\n%s' "$full" "$path")" ]]
+                [[ -f "$full" && ! -L "$full" ]]
+                [[ "$(git log -1 --format=%s HEAD^2)" == "Refresh validated table definitions" ]]
+                [[ "$(git diff --name-only HEAD^2^1 HEAD^2)" == "$full" ]]
+                [[ "$(git diff --name-only HEAD^1 HEAD^2^1)" == "$path" ]]
+              fi
+            else
+              [[ "$files" == "$path" ]]
+            fi
+          else
+            name="CI_$suffix"
+            path="PROCEDURE/$name.SQL"
+            [[ "$files" == "$path" ]]
+            case "$phase" in
+              create) body="DBMS_OUTPUT.PUT_LINE('VERSION_ONE');" ;;
+              modify) body="DBMS_OUTPUT.PUT_LINE('VERSION_TWO');" ;;
+              rollback) body="DBMS_OUTPUT.PUT_LINE(UNKNOWN_IDENTIFIER_FOR_CI);" ;;
+              cleanup) [[ ! -e "$path" ]] ;;
+            esac
+            if [[ "$phase" != cleanup ]]; then
+              [[ -f "$path" && ! -L "$path" ]]
+              printf 'CREATE OR REPLACE PROCEDURE %s IS\nBEGIN\n  %s\nEND;\n/\n' "$name" "$body" | cmp - "$path"
+            fi
           fi
+          echo "PUBLISH_TABLE_SNAPSHOTS=$publish" >> "$GITHUB_ENV"
           [[ "$(docker image inspect --format '{{.Id}}' "$tag")" == "$image" ]]
           echo "CANDIDATE_ID=$image" >> "$GITHUB_ENV"
+
+      # Fail before touching PDB1 if either service lacks the mandatory control table.
+      - name: Check both deployment control tables
+        if: inputs.service == 'pdb1' && contains(github.event.pull_request.head.ref, '/table-create/')
+        shell: bash
+        env:
+          GENPASS: ${{ secrets.genpass }}
+          HOST: ${{ vars.GENODB_HOST || 'host.docker.internal' }}
+          PORT: ${{ vars.GENODB_PORT || '1521' }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GENPASS" | docker run --rm -i --pull=never \
+            --add-host host.docker.internal:host-gateway -e HOST -e PORT \
+            --entrypoint python3.10 "$CANDIDATE_ID" -c '
+          import os, sys, cx_Oracle
+          password = sys.stdin.read()
+          for service in ("pdb1", "target"):
+              dsn = cx_Oracle.makedsn(os.environ["HOST"], int(os.environ["PORT"]), service_name=service)
+              with cx_Oracle.connect(user="sys", password=password, dsn=dsn, mode=cx_Oracle.SYSDBA) as db:
+                  with db.cursor() as cursor:
+                      cursor.execute("SELECT owner, object_name, object_type, allowed FROM githubdb.deployment_object_control WHERE 1=0")
+                      print(service, "deployment control verified")
+          '
 
       # Keep config, Liquibase files and reports in an ephemeral container.
       - name: Deploy candidate
@@ -87,13 +142,14 @@ jobs:
           echo "Syncer candidate $CANDIDATE_ID $SERVICE PR $PR_NUMBER"
           docker run --rm --pull=never --add-host host.docker.internal:host-gateway \
             -v "$GITHUB_WORKSPACE:/dbcode:ro" -e REPOPATH=/dbcode \
-            -e WORKSPACE=/tmp -e OUTPUT_DIRECTORY=/tmp -e SYSDBA=true -e USERNAME=sys \
+            -e PUBLISH_TABLE_SNAPSHOTS -e WORKSPACE=/tmp -e OUTPUT_DIRECTORY=/tmp -e SYSDBA=true -e USERNAME=sys \
             -e HOST -e PORT -e SERVICE -e GENPASS -e DEPLOY_SCHEMA -e DEPLOY_SCHEMA_PASSWORD \
             -e GITHUB_TOKEN -e PR_NUMBER -e REPO_NAME \
             --entrypoint /bin/bash "$CANDIDATE_ID" -ec '
               ACTION=config /entrypoint.sh
               status=0
               ACTION=generateall /entrypoint.sh || status=$?
-              ACTION=report /entrypoint.sh
+              # A published snapshot changes the GitHub merge SHA after the deployment.
+              if [[ "$PUBLISH_TABLE_SNAPSHOTS" != true ]]; then ACTION=report /entrypoint.sh; fi
               exit "$status"
             '
