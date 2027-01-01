@@ -1,0 +1,1 @@
+INSERT INTO CI_FILE_DEMO (ID, LABEL) VALUES (1, 'sample');
