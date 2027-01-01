@@ -21,7 +21,8 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.user.login == vars.SYNCER_TEST_ACTOR &&
-      (github.event.pull_request.changed_files == 1 ||
+      (contains(github.event.pull_request.head.ref, '/files') ||
+       github.event.pull_request.changed_files == 1 ||
        (inputs.service == 'target' && github.event.pull_request.changed_files == 2))
     runs-on: self-hosted
     timeout-minutes: 15
@@ -31,7 +32,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Restrict deployment to generated fixtures and an exact locally loaded image.
+      # Keep generated fixtures exact and validate file scenarios independently.
       - name: Verify candidate and changed path
         shell: bash
         env:
@@ -40,7 +41,7 @@ jobs:
           SERVICE: ${{ inputs.service }}
         run: |
           set -euo pipefail
-          pattern='^syncer-ci/([a-f0-9]{12})/(create|modify|rollback|cleanup|table-create|table-add|table-widen|table-invalid)/(test-[a-f0-9]{40}-[0-9]+-[0-9]+)/([a-f0-9]{64})$'
+          pattern='^syncer-ci/([a-f0-9]{12})/(create|modify|rollback|cleanup|table-create|table-add|table-widen|table-invalid|files|files-delta|files-negative)/(test-[a-f0-9]{40}-[0-9]+-[0-9]+)/([a-f0-9]{64})$'
           [[ "$BRANCH" =~ $pattern ]] || exit 1
           nonce="${BASH_REMATCH[1]}"
           phase="${BASH_REMATCH[2]}"
@@ -52,7 +53,56 @@ jobs:
           [[ "$(git rev-parse HEAD^2)" == "$HEAD_SHA" ]]
           files=$(git diff --name-only HEAD^1 HEAD)
           publish=false
-          if [[ "$phase" == table-* ]]; then
+          if [[ "$phase" == files* ]]; then
+            # A scenario is one SQL-only commit based on this exact main revision.
+            # Only the bot's full table definitions may follow the submitted commit.
+            [[ "$phase" != files-negative || "$SERVICE" == pdb1 ]]
+            submitted="$HEAD_SHA"
+            if [[ "$SERVICE" == target && "$phase" == files-delta &&
+                  "$(git show -s --format=%P "$HEAD_SHA")" != "$(git rev-parse HEAD^1)" ]]; then
+              [[ "$(git show -s --format=%B "$HEAD_SHA")" == "Refresh validated table definitions" ]]
+              submitted=$(git rev-parse "$HEAD_SHA^1")
+              [[ "$(git show -s --format=%P "$HEAD_SHA")" == "$submitted" ]]
+            fi
+            [[ "$(git show -s --format=%P "$submitted")" == "$(git rev-parse HEAD^1)" ]]
+            [[ "$(git rev-parse HEAD^{tree})" == "$(git rev-parse "$HEAD_SHA^{tree}")" ]]
+            sql_path='^(TABLE|PROCEDURE|FUNCTION|PACKAGE|PACKAGE_BODY|TRIGGER|VIEW|INDEX|SEQUENCE|SYNONYM|PRIMARY_KEY|FOREIGN_KEY|TYPE|GRANT|PERMISSIONS)/[a-zA-Z][a-zA-Z0-9_$#]{0,127}\.[sS][qQ][lL]$'
+            pkg_path='^(PACKAGE|PACKAGE_BODY)/[a-zA-Z][a-zA-Z0-9_$#]{0,127}\.[pP][kK][sSbB]$'
+            changes=$(git diff --no-renames --name-status HEAD^1 "$submitted")
+            deltas=0
+            while IFS=$'\t' read -r status path; do
+              [[ "$status" == A || "$status" == M ]]
+              [[ "$path" =~ $sql_path || "$path" =~ $pkg_path ]]
+              [[ -f "$path" && -s "$path" && ! -L "$path" ]]
+              if [[ "${path^^}" == TABLE/DELTA_* ]]; then
+                name="${path#TABLE/}"
+                name="${name%.*}"
+                name="${name:6}"
+                [[ -n "$name" ]]
+                deltas=$((deltas + 1))
+                git diff --quiet HEAD^1 "$submitted" -- ":(icase,literal)TABLE/$name.sql"
+              fi
+            done <<< "$changes"
+            if [[ "$phase" == files-delta ]]; then
+              [[ "$deltas" -gt 0 ]]
+              if [[ "$SERVICE" == pdb1 ]]; then
+                publish=true
+              elif [[ "$submitted" != "$HEAD_SHA" ]]; then
+                full_path='^TABLE/([A-Z0-9_$#]+)\.sql$'
+                snapshots=$(git diff --no-renames --name-status "$submitted" "$HEAD_SHA")
+                while IFS=$'\t' read -r status path; do
+                  [[ "$status" == A || "$status" == M ]]
+                  [[ "$path" =~ $full_path ]]
+                  name="${BASH_REMATCH[1]}"
+                  [[ -f "$path" && -s "$path" && ! -L "$path" ]]
+                  delta=$(git diff --name-only HEAD^1 "$submitted" -- ":(icase,literal)TABLE/DELTA_$name.sql")
+                  [[ -n "$delta" ]]
+                done <<< "$snapshots"
+              fi
+            elif [[ "$phase" == files ]]; then
+              [[ "$deltas" == 0 ]]
+            fi
+          elif [[ "$phase" == table-* ]]; then
             name="CI_T_$suffix"
             full="TABLE/$name.sql"
             path="TABLE/DELTA_$name.sql"
@@ -100,7 +150,10 @@ jobs:
 
       # Fail before touching PDB1 if either service lacks the mandatory control table.
       - name: Check both deployment control tables
-        if: inputs.service == 'pdb1' && contains(github.event.pull_request.head.ref, '/table-create/')
+        if: >-
+          inputs.service == 'pdb1' &&
+          (contains(github.event.pull_request.head.ref, '/table-create/') ||
+           contains(github.event.pull_request.head.ref, '/files'))
         shell: bash
         env:
           GENPASS: ${{ secrets.genpass }}
